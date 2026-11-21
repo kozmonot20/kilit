@@ -1,14 +1,18 @@
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 import math
 import time
 import cv2
 import numpy as np
 
-# --- KAMERA KALİBRASYON AYARLARI ---
-HORIZONTAL_FOV = 65.0
-VERTICAL_FOV = 40.0
-MIN_TARGET_AREA = 150  # Gürültüyü (sinek/piksel hatası) elemek için minimum piksel alanı
+# --- KAMERA KALİBRASYON VE FİLTRE AYARLARI ---
+BASE_HORIZONTAL_FOV = 65.0
+BASE_VERTICAL_FOV = 40.0
+MIN_TARGET_AREA = 120
+MAX_TARGET_AREA = 15000
+CONTRAST_THRESHOLD = 45
+CONFIRM_FRAMES = 5
+zoom_level = 1.0
 
 # CSV Telemetri Dosyası
 timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -17,6 +21,7 @@ with open(log_filename, mode="w", newline="") as f:
     writer = csv.writer(f)
     writer.writerow([
         "Zaman_UTC",
+        "Zoom",
         "X_Px",
         "Y_Px",
         "Azimuth_Deg",
@@ -27,45 +32,65 @@ with open(log_filename, mode="w", newline="") as f:
 
 cap = cv2.VideoCapture(0)
 ret, first_frame = cap.read()
-h, w, _ = first_frame.shape
+if not ret:
+    print("HATA: Kamera açılamadı!")
+    exit()
+
+h, w = first_frame.shape[:2]
 center_x, center_y = w // 2, h // 2
 
-# Otomatik Video Kaydedici (Sadece kilitlenme anında kayıt yapar)
-fourcc = cv2.VideoWriter_fourcc(*"XVID")
+fourcc = cv2.VideoWriter_fourcc(*"mp4v")
 video_out = cv2.VideoWriter(
-    f"uap_kanit_{timestamp_str}.avi", fourcc, 20.0, (w, h)
+    f"uap_kanit_{timestamp_str}.mp4", fourcc, 20.0, (w, h)
 )
 
-# Arka Plan Ayrıştırıcı (Hareketli cisimleri otonom yakalar)
 bg_subtractor = cv2.createBackgroundSubtractorMOG2(
-    history=300, varThreshold=40, detectShadows=False
+    history=500, varThreshold=100, detectShadows=False
 )
 
 prev_time = time.perf_counter()
 prev_az, prev_el = 0.0, 0.0
 mode = "WHOT"
-lock_frames = 0
+track_streak = 0
+last_pos = None
 
-print("OTONOM GÖZLEM SİSTEMİ AKTİF. Kamerayı gökyüzüne doğrultun...")
-print("Çıkış için 'Q', Termal Mod değişimi için 'M' tuşuna basın.")
+print("SİSTEM AKTİF:")
+print("[1] Kapat | [2] Termal Mod | [3] Hassas | [4] Az Hassas | [5] Yakınlaştır | [6] Uzaklaştır")
 
 while True:
     ret, frame = cap.read()
     if not ret:
         break
 
+    frame = cv2.resize(frame, (w, h))
+
+    # --- DİJİTAL OPTİK ZOOM (5 ve 6 Tuşları) ---
+    if zoom_level > 1.0:
+        zw = int(w / zoom_level)
+        zh = int(h / zoom_level)
+        zx1 = (w - zw) // 2
+        zy1 = (h - zh) // 2
+        cropped = frame[zy1 : zy1 + zh, zx1 : zx1 + zw]
+        frame = cv2.resize(cropped, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # Zoom'a göre gerçek anlık görüş açısı (FOV)
+    curr_hfov = BASE_HORIZONTAL_FOV / zoom_level
+    curr_vfov = BASE_VERTICAL_FOV / zoom_level
+
     curr_time = time.perf_counter()
     dt = curr_time - prev_time if (curr_time - prev_time) > 0 else 0.001
 
-    # 1. Görüntü İyileştirme (FLIR Termal Kontrast)
+    # 1. Görüntü İyileştirme
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
     enhanced = clahe.apply(gray)
+    bg_mean = float(np.mean(enhanced))
 
-    # 2. Otonom Hareket ve Hedef Tespiti
-    blurred = cv2.GaussianBlur(enhanced, (7, 7), 0)
+    # 2. Hareket Maskesi
+    blurred = cv2.GaussianBlur(enhanced, (9, 9), 0)
     fg_mask = bg_subtractor.apply(blurred)
-    _, thresh = cv2.threshold(fg_mask, 200, 255, cv2.THRESH_BINARY)
+    _, thresh = cv2.threshold(fg_mask, 220, 255, cv2.THRESH_BINARY)
+    thresh = cv2.erode(thresh, None, iterations=1)
     thresh = cv2.dilate(thresh, None, iterations=2)
 
     contours, _ = cv2.findContours(
@@ -84,122 +109,157 @@ while True:
     cv2.line(hud, (center_x, center_y - 35), (center_x, center_y - 10), hud_color, 1)
     cv2.line(hud, (center_x, center_y + 10), (center_x, center_y + 35), hud_color, 1)
 
-    # En belirgin hedefi seç
-    valid_targets = [
-        c for c in contours if cv2.contourArea(c) > MIN_TARGET_AREA
-    ]
+    # 3. Akıllı Hedef Eleme
+    valid_targets = []
+    for c in contours:
+        area = cv2.contourArea(c)
+        if MIN_TARGET_AREA < area < MAX_TARGET_AREA:
+            x, y, bw, bh = cv2.boundingRect(c)
+            roi = enhanced[y : y + bh, x : x + bw]
+            if roi.size > 0:
+                snr = abs(float(np.mean(roi)) - bg_mean)
+                if snr >= CONTRAST_THRESHOLD:
+                    valid_targets.append((c, snr))
 
     if valid_targets:
-        # En büyük/belirgin anomaliye otonom kilitlen
-        target = max(valid_targets, key=cv2.contourArea)
+        target, snr_diff = max(valid_targets, key=lambda item: item[1])
         x, y, bw, bh = cv2.boundingRect(target)
         obj_x = x + bw // 2
         obj_y = y + bh // 2
-        lock_frames += 1
 
-        # Gerçek Kinematik Hesaplamalar
-        az_offset = ((obj_x - center_x) / (w / 2)) * (HORIZONTAL_FOV / 2)
-        el_offset = ((center_y - obj_y) / (h / 2)) * (VERTICAL_FOV / 2)
-
-        if lock_frames > 1:
-            d_az = az_offset - prev_az
-            d_el = el_offset - prev_el
-            angular_velocity = math.sqrt(d_az**2 + d_el**2) / dt
+        if last_pos is not None:
+            dist = math.hypot(obj_x - last_pos[0], obj_y - last_pos[1])
+            if dist < 120:
+                track_streak += 1
+            else:
+                track_streak = 1
         else:
-            angular_velocity = 0.0
+            track_streak = 1
 
-        prev_az, prev_el = az_offset, el_offset
+        last_pos = (obj_x, obj_y)
 
-        # Kontrast / Sinyal Farkı
-        roi = enhanced[y : y + bh, x : x + bw]
-        snr_diff = (
-            abs(float(np.mean(roi)) - float(np.mean(enhanced)))
-            if roi.size > 0
-            else 0.0
-        )
+        if track_streak < CONFIRM_FRAMES:
+            cv2.rectangle(hud, (x - 5, y - 5), (x + bw + 5, y + bh + 5), (0, 255, 255), 1)
+            cv2.putText(
+                hud,
+                f"ANALYZING ({track_streak}/{CONFIRM_FRAMES})",
+                (x - 5, y - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (0, 255, 255),
+                1,
+            )
+        else:
+            # DOĞRULANMIŞ HEDEF: TAM KİLİTLENME
+            az_offset = ((obj_x - center_x) / (w / 2)) * (curr_hfov / 2)
+            el_offset = ((center_y - obj_y) / (h / 2)) * (curr_vfov / 2)
 
-        # FLIR Kilitlenme Çizimleri
-        cv2.rectangle(hud, (x - 8, y - 8), (x + bw + 8, y + bh + 8), (0, 255, 0), 2)
-        cv2.line(hud, (center_x, center_y), (obj_x, obj_y), (0, 255, 0), 1)
+            if track_streak > CONFIRM_FRAMES:
+                d_az = az_offset - prev_az
+                d_el = el_offset - prev_el
+                angular_velocity = math.sqrt(d_az**2 + d_el**2) / dt
+            else:
+                angular_velocity = 0.0
 
+            prev_az, prev_el = az_offset, el_offset
+
+            cv2.rectangle(hud, (x - 8, y - 8), (x + bw + 8, y + bh + 8), (0, 255, 0), 2)
+            cv2.line(hud, (center_x, center_y), (obj_x, obj_y), (0, 255, 0), 1)
+
+            cv2.putText(
+                hud,
+                "TARGET LOCKED [REC]",
+                (x - 8, y - 14),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 255, 0),
+                2,
+            )
+            cv2.putText(
+                hud,
+                f"AZIMUTH: {az_offset:+.2f} DEG",
+                (20, h - 85),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                hud_color,
+                1,
+            )
+            cv2.putText(
+                hud,
+                f"ELEVATION: {el_offset:+.2f} DEG",
+                (20, h - 62),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                hud_color,
+                1,
+            )
+            cv2.putText(
+                hud,
+                f"ANG VELOCITY: {angular_velocity:.2f} DEG/S",
+                (20, h - 38),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 255, 0),
+                2,
+            )
+            cv2.putText(
+                hud,
+                f"SNR: {snr_diff:.1f} | THR: {CONTRAST_THRESHOLD}",
+                (w - 230, h - 38),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                hud_color,
+                1,
+            )
+
+            utc_now = datetime.now(timezone.utc)
+            with open(log_filename, mode="a", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    utc_now.isoformat(),
+                    round(zoom_level, 1),
+                    obj_x,
+                    obj_y,
+                    round(az_offset, 3),
+                    round(el_offset, 3),
+                    round(angular_velocity, 3),
+                    round(snr_diff, 2),
+                ])
+
+            if video_out.isOpened():
+                video_out.write(hud)
+    else:
+        track_streak = 0
+        last_pos = None
         cv2.putText(
             hud,
-            "AUTO-LOCKED [REC]",
-            (x - 8, y - 14),
+            f"SCANNING... | THR: {CONTRAST_THRESHOLD}",
+            (20, h - 38),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
-            (0, 255, 0),
-            2,
-        )
-        cv2.putText(
-            hud,
-            f"AZIMUTH: {az_offset:+.2f} DEG",
-            (20, h - 80),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            hud_color,
-            1,
-        )
-        cv2.putText(
-            hud,
-            f"ELEVATION: {el_offset:+.2f} DEG",
-            (20, h - 55),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            hud_color,
-            1,
-        )
-        cv2.putText(
-            hud,
-            f"ANG VELOCITY: {angular_velocity:.2f} DEG/S",
-            (20, h - 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 255, 0),
-            2,
-        )
-        cv2.putText(
-            hud,
-            f"SNR DELTA: {snr_diff:.1f}",
-            (w - 220, h - 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            hud_color,
-            1,
-        )
-
-        # Telemetriyi CSV'ye ve Görüntüyü Videoya Kaydet
-        with open(log_filename, mode="a", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                datetime.utcnow().isoformat(),
-                obj_x,
-                obj_y,
-                round(az_offset, 3),
-                round(el_offset, 3),
-                round(angular_velocity, 3),
-                round(snr_diff, 2),
-            ])
-
-        video_out.write(hud)
-    else:
-        lock_frames = 0
-        cv2.putText(
-            hud,
-            "SCANNING SKY...",
-            (20, h - 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
             (0, 200, 255),
             1,
         )
 
+    # Alt Tuş Rehberi Çubuğu
+    cv2.putText(
+        hud,
+        "[1]Kapat [2]Termal [3]Hassas+ [4]Hassas- [5]Zoom+ [6]Zoom-",
+        (20, h - 12),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (160, 200, 160),
+        1,
+    )
+
     # Üst Bilgi Paneli
     fps = 1.0 / dt
     prev_time = curr_time
+    utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
     cv2.putText(
         hud,
-        f"FLIR AUTONOMOUS // {mode}",
+        f"FLIR RADAR // {mode} // ZOOM: {zoom_level:.1f}x",
         (20, 30),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.6,
@@ -208,16 +268,16 @@ while True:
     )
     cv2.putText(
         hud,
-        f"FPS: {fps:.1f}",
-        (w - 130, 30),
+        f"FPS: {fps:.1f} | FOV: {curr_hfov:.1f}x{curr_vfov:.1f}",
+        (w - 220, 30),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
+        0.48,
         hud_color,
         1,
     )
     cv2.putText(
         hud,
-        datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        utc_str,
         (20, 55),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
@@ -227,13 +287,22 @@ while True:
 
     cv2.imshow("OTONOM UAP GOZLEM SISTEMI", hud)
 
+    # --- 1-2-3-4-5-6 TUŞ KONTROLLERİ ---
     key = cv2.waitKey(1) & 0xFF
-    if key == ord("m"):
-        mode = "BHOT" if mode == "WHOT" else "WHOT"
-    elif key == ord("q"):
+    if key == ord("1"):
         break
+    elif key == ord("2"):
+        mode = "BHOT" if mode == "WHOT" else "WHOT"
+    elif key == ord("3"):
+        CONTRAST_THRESHOLD = max(10, CONTRAST_THRESHOLD - 5)
+    elif key == ord("4"):
+        CONTRAST_THRESHOLD = min(150, CONTRAST_THRESHOLD + 5)
+    elif key == ord("5"):
+        zoom_level = min(5.0, round(zoom_level + 0.5, 1))
+    elif key == ord("6"):
+        zoom_level = max(1.0, round(zoom_level - 0.5, 1))
 
 cap.release()
 video_out.release()
 cv2.destroyAllWindows()
-print(f"Oturum kapandı. Video ve CSV telemetri dosyaları kaydedildi.")
+print("Sistem kapatıldı. Kayıtlar masaüstüne işlendi.")
