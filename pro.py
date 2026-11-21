@@ -25,7 +25,7 @@ print(f"Bulunan kameralar: {available_cams}")
 if len(available_cams) > 1:
     cam_id = int(input(f"Kullanmak istediğin kamera numarasını yaz {available_cams}: "))
 else:
-    cam_id = available_cams[0]
+    cam_id = available_cams
     print(f"Tek kamera bulundu, {cam_id} numaralı kamera seçildi.")
 
 # --- KALİBRASYON VE SİSTEM AYARLARI ---
@@ -35,11 +35,18 @@ MIN_TARGET_AREA = 45
 MAX_TARGET_AREA = 18000
 CONTRAST_THRESHOLD = 38
 CONFIRM_FRAMES = 4
+LOCK_GATE_RADIUS = 95
 zoom_level = 1.0
 night_gain = 1.0
 
-modes = ["WHOT", "BHOT", "FLIR-GRN", "IRONBOW"]
-mode_idx = 0
+# 5 Profesyonel Mod (STARLIGHT-NV Eklendi)
+modes = ["WHOT", "BHOT", "FLIR-GRN", "IRONBOW", "STARLIGHT-NV"]
+mode_idx = 4  # Doğrudan STARLIGHT-NV (Askeri Düşük Işık) modunda başlar
+
+# Starlight-NV için Gamma ve Fosfor Tablosu (Hızlı İşleme İçin Ön Hesaplamalı)
+gamma = 0.65
+inv_gamma = 1.0 / gamma
+gamma_table = np.array([((i / 255.0) ** inv_gamma) * 255 for i in np.arange(0, 256)]).astype("uint8")
 
 timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
 log_filename = f"uap_telemetri_pro_{timestamp_str}.csv"
@@ -93,12 +100,14 @@ prev_az, prev_el = 0.0, 0.0
 prev_vel = 0.0
 track_streak = 0
 last_pos = None
+is_sticky_locked = False
+lost_frames = 0
 pan_x, pan_y = center_x, center_y
 
 clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
 
-print("ATFLIR ULTRA-PRO SİSTEMİ AKTİF (EIS + PiP + 50x ZOOM)")
-print("1:Kapat | 2:Mod | 3:Hassas+ | 4:Hassas- | 5:Zoom+ (50x) | 6:Zoom- | 7:Gece+ | 8:Gece-")
+print("ATFLIR ULTRA-PRO [STARLIGHT-NV] AKTİF")
+print("1:Kapat | 2:Mod | 3:Hassas+ | 4:Hassas- | 5:Zoom+ | 6:Zoom- | 7:Gece+ | 8:Gece- | 9:Kilit Bırak")
 
 while True:
     ret, raw_frame = cap.read()
@@ -146,39 +155,66 @@ while True:
             if roi.size > 0:
                 snr = abs(float(np.mean(roi)) - bg_mean)
                 if snr >= CONTRAST_THRESHOLD:
-                    valid_targets.append(((sx * 2, sy * 2, sbw * 2, sbh * 2), snr))
+                    fx, fy, fbw, fbh = sx * 2, sy * 2, sbw * 2, sbh * 2
+                    cx, cy = fx + fbw // 2, fy + fbh // 2
+                    valid_targets.append(((fx, fy, fbw, fbh, cx, cy), snr))
 
     target_locked = False
     target_box = None
     snr_diff = 0.0
 
-    if valid_targets:
-        (x, y, bw, bh), snr_diff = max(valid_targets, key=lambda item: item[1])
-        obj_x = x + bw // 2
-        obj_y = y + bh // 2
-
-        if last_pos is not None:
-            dist = math.hypot(obj_x - last_pos[0], obj_y - last_pos[1])
-            track_streak = track_streak + 1 if dist < 160 else 1
-        else:
-            track_streak = 1
-
-        last_pos = (obj_x, obj_y)
-
-        if track_streak >= CONFIRM_FRAMES:
+    if is_sticky_locked and last_pos is not None:
+        gated_targets = [
+            t for t in valid_targets
+            if math.hypot(t - last_pos, t - last_pos) <= LOCK_GATE_RADIUS
+        ]
+        if gated_targets:
+            best = min(
+                gated_targets,
+                key=lambda t: math.hypot(t - last_pos, t - last_pos)
+            )
+            target_box, snr_diff = best
+            last_pos = (target_box, target_box)
             target_locked = True
-            target_box = (x, y, bw, bh, obj_x, obj_y)
-            pan_speed = 0.35 if zoom_level >= 15.0 else 0.2
-            pan_x = int((1.0 - pan_speed) * pan_x + pan_speed * obj_x)
-            pan_y = int((1.0 - pan_speed) * pan_y + pan_speed * obj_y)
+            lost_frames = 0
+            track_streak += 1
         else:
-            trail_points.clear()
-            pan_x = int(0.9 * pan_x + 0.1 * center_x)
-            pan_y = int(0.9 * pan_y + 0.1 * center_y)
+            lost_frames += 1
+            if lost_frames > 12:
+                is_sticky_locked = False
+                track_streak = 0
+                last_pos = None
+                trail_points.clear()
     else:
-        track_streak = 0
-        last_pos = None
-        trail_points.clear()
+        if valid_targets:
+            best = max(valid_targets, key=lambda item: item)
+            box_data, snr_diff = best
+            obj_x, obj_y = box_data, box_data
+
+            if last_pos is not None:
+                dist = math.hypot(obj_x - last_pos, obj_y - last_pos)
+                track_streak = track_streak + 1 if dist < 120 else 1
+            else:
+                track_streak = 1
+
+            last_pos = (obj_x, obj_y)
+
+            if track_streak >= CONFIRM_FRAMES:
+                is_sticky_locked = True
+                target_locked = True
+                target_box = box_data
+                lost_frames = 0
+        else:
+            track_streak = 0
+            last_pos = None
+            trail_points.clear()
+
+    if target_locked and target_box is not None:
+        obj_x, obj_y = target_box, target_box
+        pan_speed = 0.35 if zoom_level >= 15.0 else 0.2
+        pan_x = int((1.0 - pan_speed) * pan_x + pan_speed * obj_x)
+        pan_y = int((1.0 - pan_speed) * pan_y + pan_speed * obj_y)
+    elif not is_sticky_locked:
         pan_x = int(0.9 * pan_x + 0.1 * center_x)
         pan_y = int(0.9 * pan_y + 0.1 * center_y)
     if zoom_level > 1.0:
@@ -212,9 +248,16 @@ while True:
         zeros = np.zeros_like(enhanced_zoomed)
         hud = cv2.merge([zeros, enhanced_zoomed, zeros])
         hud_color = (150, 255, 150)
-    else:
+    elif curr_mode == "IRONBOW":
         hud = cv2.applyColorMap(enhanced_zoomed, cv2.COLORMAP_INFERNO)
         hud_color = (255, 255, 255)
+    else:  # STARLIGHT-NV (Askeri Düşük Işık / Beyaz-Camgöbeği Fosfor)
+        starlight = cv2.LUT(enhanced_zoomed, gamma_table)
+        b_ch = np.clip(starlight * 1.15, 0, 255).astype(np.uint8)
+        g_ch = np.clip(starlight * 1.05, 0, 255).astype(np.uint8)
+        r_ch = np.clip(starlight * 0.75, 0, 255).astype(np.uint8)
+        hud = cv2.merge([b_ch, g_ch, r_ch])
+        hud_color = (255, 240, 180)
 
     cv2.line(hud, (center_x - 50, center_y), (center_x - 15, center_y), hud_color, 1)
     cv2.line(hud, (center_x + 15, center_y), (center_x + 50, center_y), hud_color, 1)
@@ -283,7 +326,7 @@ while True:
 
         cv2.putText(
             hud,
-            "LKD // ATFLIR [REC]",
+            "STICKY-LKD [REC]",
             (left_x, max(20, top_y - 10)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
@@ -318,6 +361,16 @@ while True:
 
         if video_out.isOpened():
             video_out.write(hud)
+    elif is_sticky_locked:
+        cv2.putText(
+            hud,
+            f"COASTING LOCK ({lost_frames}/12)...",
+            (20, h - 44),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (0, 165, 255),
+            1,
+        )
     elif valid_targets and track_streak < CONFIRM_FRAMES:
         cv2.putText(
             hud,
@@ -351,8 +404,8 @@ while True:
         cv2.rectangle(pip_img, (rx1, ry1), (rx2, ry2), (0, 255, 0), 1)
 
         if target_locked and target_box is not None:
-            px = int((target_box[4] / w) * pip_w)
-            py = int((target_box[5] / h) * pip_h)
+            px = int((target_box / w) * pip_w)
+            py = int((target_box / h) * pip_h)
             cv2.circle(pip_img, (px, py), 3, (0, 0, 255), -1)
 
         hud[pip_y : pip_y + pip_h, pip_x : pip_x + pip_w] = pip_img
@@ -361,10 +414,10 @@ while True:
 
     cv2.putText(
         hud,
-        "1:Kapat 2:Mod 3:Hassas+ 4:Hassas- 5:Zoom+ (50x) 6:Zoom- 7:Gece+ 8:Gece-",
+        "1:Kapat 2:Mod 3:Hassas+ 4:Hassas- 5:Zoom+ 6:Zoom- 7:Gece+ 8:Gece- 9:Kilit Birak",
         (20, h - 14),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.45,
+        0.43,
         hud_color,
         1,
     )
@@ -375,7 +428,7 @@ while True:
 
     cv2.putText(
         hud,
-        f"ATFLIR-PRO [EIS] // {curr_mode} // {zoom_level:.1f}x NAR",
+        f"ATFLIR-PRO [STICKY] // {curr_mode} // {zoom_level:.1f}x NAR",
         (20, 30),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.58,
@@ -422,6 +475,11 @@ while True:
         night_gain = min(3.5, round(night_gain + 0.25, 2))
     elif key == ord("8"):
         night_gain = max(1.0, round(night_gain - 0.25, 2))
+    elif key == ord("9"):
+        is_sticky_locked = False
+        track_streak = 0
+        last_pos = None
+        trail_points.clear()
 
 cap.release()
 video_out.release()
