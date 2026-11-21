@@ -25,7 +25,7 @@ print(f"Bulunan kameralar: {available_cams}")
 if len(available_cams) > 1:
     cam_id = int(input(f"Kullanmak istediğin kamera numarasını yaz {available_cams}: "))
 else:
-    cam_id = available_cams
+    cam_id = available_cams[0]
     print(f"Tek kamera bulundu, {cam_id} numaralı kamera seçildi.")
 
 # --- KALİBRASYON VE SİSTEM AYARLARI ---
@@ -36,7 +36,7 @@ MAX_TARGET_AREA = 18000
 CONTRAST_THRESHOLD = 38
 CONFIRM_FRAMES = 4
 zoom_level = 1.0
-night_gain = 1.0  # Gece ışık kazancı (1.0x - 3.5x)
+night_gain = 1.0
 
 modes = ["WHOT", "BHOT", "FLIR-GRN", "IRONBOW"]
 mode_idx = 0
@@ -83,8 +83,11 @@ bg_subtractor = cv2.createBackgroundSubtractorMOG2(
 )
 
 acc_frame = first_frame.copy()
-trail_points = deque(maxlen=25)  # Hedef yörünge izi
+prev_gray_eis = cv2.cvtColor(
+    cv2.resize(first_frame, (w // 4, h // 4)), cv2.COLOR_BGR2GRAY
+).astype(np.float32)
 
+trail_points = deque(maxlen=25)
 prev_time = time.perf_counter()
 prev_az, prev_el = 0.0, 0.0
 prev_vel = 0.0
@@ -94,22 +97,32 @@ pan_x, pan_y = center_x, center_y
 
 clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
 
-print(f"ATFLIR PRO GÖZLEM SİSTEMİ AKTİF (Kamera {cam_id} - {w}x{h})")
-print("1:Kapat | 2:Mod | 3:Hassas+ | 4:Hassas- | 5:Zoom+ | 6:Zoom- | 7:Gece+ | 8:Gece-")
+print("ATFLIR ULTRA-PRO SİSTEMİ AKTİF (EIS + PiP + 50x ZOOM)")
+print("1:Kapat | 2:Mod | 3:Hassas+ | 4:Hassas- | 5:Zoom+ (50x) | 6:Zoom- | 7:Gece+ | 8:Gece-")
 
 while True:
     ret, raw_frame = cap.read()
     if not ret:
         break
 
-    # Gece Işık Kazancı (Gain) Uygula
     if night_gain > 1.0:
         raw_frame = cv2.convertScaleAbs(raw_frame, alpha=night_gain, beta=10)
 
-    # Akıcı Kare Harmanlama (Kumlanma Engelleyici)
-    cv2.addWeighted(raw_frame, 0.65, acc_frame, 0.35, 0, acc_frame)
+    curr_gray_eis = cv2.cvtColor(
+        cv2.resize(raw_frame, (w // 4, h // 4)), cv2.COLOR_BGR2GRAY
+    ).astype(np.float32)
+    (shift_x, shift_y), _ = cv2.phaseCorrelate(prev_gray_eis, curr_gray_eis)
+    prev_gray_eis = curr_gray_eis
 
-    # Hızlı Geniş Açı Radar Taraması
+    if abs(shift_x) < 15 and abs(shift_y) < 15:
+        M = np.float32([[1, 0, -shift_x * 4], [0, 1, -shift_y * 4]])
+        raw_frame = cv2.warpAffine(
+            raw_frame, M, (w, h), borderMode=cv2.BORDER_REPLICATE
+        )
+
+    blend_alpha = 0.45 if zoom_level > 15.0 else 0.65
+    cv2.addWeighted(raw_frame, blend_alpha, acc_frame, 1.0 - blend_alpha, 0, acc_frame)
+
     small_gray = cv2.cvtColor(
         cv2.resize(acc_frame, (w // 2, h // 2)), cv2.COLOR_BGR2GRAY
     )
@@ -140,12 +153,12 @@ while True:
     snr_diff = 0.0
 
     if valid_targets:
-        (x, y, bw, bh), snr_diff = max(valid_targets, key=lambda item: item)
+        (x, y, bw, bh), snr_diff = max(valid_targets, key=lambda item: item[1])
         obj_x = x + bw // 2
         obj_y = y + bh // 2
 
         if last_pos is not None:
-            dist = math.hypot(obj_x - last_pos, obj_y - last_pos)
+            dist = math.hypot(obj_x - last_pos[0], obj_y - last_pos[1])
             track_streak = track_streak + 1 if dist < 160 else 1
         else:
             track_streak = 1
@@ -155,8 +168,9 @@ while True:
         if track_streak >= CONFIRM_FRAMES:
             target_locked = True
             target_box = (x, y, bw, bh, obj_x, obj_y)
-            pan_x = int(0.8 * pan_x + 0.2 * obj_x)
-            pan_y = int(0.8 * pan_y + 0.2 * obj_y)
+            pan_speed = 0.35 if zoom_level >= 15.0 else 0.2
+            pan_x = int((1.0 - pan_speed) * pan_x + pan_speed * obj_x)
+            pan_y = int((1.0 - pan_speed) * pan_y + pan_speed * obj_y)
         else:
             trail_points.clear()
             pan_x = int(0.9 * pan_x + 0.1 * center_x)
@@ -167,10 +181,9 @@ while True:
         trail_points.clear()
         pan_x = int(0.9 * pan_x + 0.1 * center_x)
         pan_y = int(0.9 * pan_y + 0.1 * center_y)
-    # Lanczos4 Süper Zoom ve Keskinleştirme
     if zoom_level > 1.0:
-        zw = max(32, int(w / zoom_level))
-        zh = max(32, int(h / zoom_level))
+        zw = max(16, int(w / zoom_level))
+        zh = max(10, int(h / zoom_level))
 
         zx1 = max(0, min(w - zw, pan_x - zw // 2))
         zy1 = max(0, min(h - zh, pan_y - zh // 2))
@@ -188,29 +201,26 @@ while True:
     gray_zoomed = cv2.cvtColor(zoomed_frame, cv2.COLOR_BGR2GRAY)
     enhanced_zoomed = clahe.apply(gray_zoomed)
 
-    # 4 Spektral Görüntü Modu Uygulaması
     curr_mode = modes[mode_idx]
     if curr_mode == "WHOT":
         hud = cv2.cvtColor(enhanced_zoomed, cv2.COLOR_GRAY2BGR)
         hud_color = (220, 255, 220)
     elif curr_mode == "BHOT":
         hud = cv2.cvtColor(cv2.bitwise_not(enhanced_zoomed), cv2.COLOR_GRAY2BGR)
-        hud_color = (20, 40, 20)  # Beyaz gökyüzünde koyu okunabilir HUD
+        hud_color = (20, 40, 20)
     elif curr_mode == "FLIR-GRN":
         zeros = np.zeros_like(enhanced_zoomed)
         hud = cv2.merge([zeros, enhanced_zoomed, zeros])
         hud_color = (150, 255, 150)
-    else:  # IRONBOW
+    else:
         hud = cv2.applyColorMap(enhanced_zoomed, cv2.COLORMAP_INFERNO)
         hud_color = (255, 255, 255)
 
-    # ATFLIR Merkez Nişangahı ve Açı Cetveli
     cv2.line(hud, (center_x - 50, center_y), (center_x - 15, center_y), hud_color, 1)
     cv2.line(hud, (center_x + 15, center_y), (center_x + 50, center_y), hud_color, 1)
     cv2.line(hud, (center_x, center_y - 50), (center_x, center_y - 15), hud_color, 1)
     cv2.line(hud, (center_x, center_y + 15), (center_x, center_y + 50), hud_color, 1)
 
-    # Üst Pusula / Açı Skalası Çizgileri
     for offset in range(-200, 201, 40):
         tick_h = 10 if offset % 80 == 0 else 5
         cv2.line(hud, (center_x + offset, 70), (center_x + offset, 70 + tick_h), hud_color, 1)
@@ -234,11 +244,9 @@ while True:
 
         trail_points.append((z_obj_x, z_obj_y))
 
-        # Yörünge İzini Çiz (Trajectory)
         for i in range(1, len(trail_points)):
             cv2.line(hud, trail_points[i - 1], trail_points[i], (0, 255, 255), 1)
 
-        # Kinematik Hesaplamalar (Hız ve İvme)
         az_offset = ((obj_x - center_x) / (w / 2)) * (BASE_HORIZONTAL_FOV / 2)
         el_offset = ((center_y - obj_y) / (h / 2)) * (BASE_VERTICAL_FOV / 2)
 
@@ -254,7 +262,6 @@ while True:
         prev_az, prev_el = az_offset, el_offset
         prev_vel = angular_velocity
 
-        # ORİJİNAL FLIR1 İKİ YAN ÇUBUKLU KİLİTLENME NİŞANGAHI
         bar_offset = max(25, zbw // 2 + 18)
         bar_half_h = max(22, zbh // 2 + 12)
         tick_len = 8
@@ -284,13 +291,11 @@ while True:
             2,
         )
 
-        # Sol Alt Telemetri Bloğu
         cv2.putText(hud, f"AZ  : {az_offset:+06.2f} DEG", (20, h - 110), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 1)
         cv2.putText(hud, f"EL  : {el_offset:+06.2f} DEG", (20, h - 88), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 1)
         cv2.putText(hud, f"VEL : {angular_velocity:06.2f} DEG/S", (20, h - 66), cv2.FONT_HERSHEY_SIMPLEX, 0.5, lock_color, 2)
         cv2.putText(hud, f"ACC : {angular_accel:+06.2f} DEG/S2", (20, h - 44), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 1)
 
-        # Sağ Alt Sensör Bloğu
         cv2.putText(hud, f"SNR DELTA : {snr_diff:.1f}", (w - 230, h - 66), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 1)
         cv2.putText(hud, f"THR / GAIN: {CONTRAST_THRESHOLD} / {night_gain:.1f}x", (w - 230, h - 44), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 1)
 
@@ -334,10 +339,29 @@ while True:
             1,
         )
 
-    # Alt Tuş Kontrol Çubuğu
+    if zoom_level > 1.0:
+        pip_w, pip_h = 240, 135
+        pip_x, pip_y = w - pip_w - 20, 65
+        pip_img = cv2.resize(acc_frame, (pip_w, pip_h))
+
+        rx1 = int((zx1 / w) * pip_w)
+        ry1 = int((zy1 / h) * pip_h)
+        rx2 = max(rx1 + 4, int(((zx1 + zw) / w) * pip_w))
+        ry2 = max(ry1 + 4, int(((zy1 + zh) / h) * pip_h))
+        cv2.rectangle(pip_img, (rx1, ry1), (rx2, ry2), (0, 255, 0), 1)
+
+        if target_locked and target_box is not None:
+            px = int((target_box[4] / w) * pip_w)
+            py = int((target_box[5] / h) * pip_h)
+            cv2.circle(pip_img, (px, py), 3, (0, 0, 255), -1)
+
+        hud[pip_y : pip_y + pip_h, pip_x : pip_x + pip_w] = pip_img
+        cv2.rectangle(hud, (pip_x, pip_y), (pip_x + pip_w, pip_y + pip_h), hud_color, 1)
+        cv2.putText(hud, "WIDE RADAR 1.0x", (pip_x + 5, pip_y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 0), 1)
+
     cv2.putText(
         hud,
-        "1:Kapat 2:Mod 3:Hassas+ 4:Hassas- 5:Zoom+ 6:Zoom- 7:Gece+ 8:Gece-",
+        "1:Kapat 2:Mod 3:Hassas+ 4:Hassas- 5:Zoom+ (50x) 6:Zoom- 7:Gece+ 8:Gece-",
         (20, h - 14),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.45,
@@ -345,14 +369,13 @@ while True:
         1,
     )
 
-    # Üst Kokpit Bilgi Paneli
     fps = 1.0 / dt
     prev_time = curr_time
     utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     cv2.putText(
         hud,
-        f"ATFLIR-PRO // {curr_mode} // {zoom_level:.1f}x NAR",
+        f"ATFLIR-PRO [EIS] // {curr_mode} // {zoom_level:.1f}x NAR",
         (20, 30),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.58,
@@ -380,7 +403,6 @@ while True:
 
     cv2.imshow("ATFLIR PRO UAP OBSERVATORY", hud)
 
-    # --- 1-8 TUŞ KONTROLLERİ ---
     key = cv2.waitKey(1) & 0xFF
     if key == ord("1"):
         break
@@ -391,10 +413,10 @@ while True:
     elif key == ord("4"):
         CONTRAST_THRESHOLD = min(150, CONTRAST_THRESHOLD + 5)
     elif key == ord("5"):
-        step = 0.5 if zoom_level < 5.0 else 1.0
-        zoom_level = min(20.0, round(zoom_level + step, 1))
+        step = 1.0 if zoom_level < 10.0 else 2.5
+        zoom_level = min(50.0, round(zoom_level + step, 1))
     elif key == ord("6"):
-        step = 0.5 if zoom_level <= 5.0 else 1.0
+        step = 1.0 if zoom_level <= 10.0 else 2.5
         zoom_level = max(1.0, round(zoom_level - step, 1))
     elif key == ord("7"):
         night_gain = min(3.5, round(night_gain + 0.25, 2))
