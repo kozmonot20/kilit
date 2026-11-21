@@ -5,6 +5,28 @@ import time
 import cv2
 import numpy as np
 
+# --- KAMERA SEÇİCİ (Yanlış kamerayı önler) ---
+print("Aktif kameralar taranıyor...")
+available_cams = []
+for idx in range(4):
+    test_cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+    if test_cap.isOpened():
+        ret, _ = test_cap.read()
+        if ret:
+            available_cams.append(idx)
+        test_cap.release()
+
+if not available_cams:
+    print("HATA: Hiçbir kamera bulunamadı!")
+    exit()
+
+print(f"Bulunan kameralar: {available_cams}")
+if len(available_cams) > 1:
+    cam_id = int(input(f"Kullanmak istediğin kamera numarasını yaz {available_cams}: "))
+else:
+    cam_id = available_cams[0]
+    print(f"Tek kamera bulundu, {cam_id} numaralı kamera seçildi.")
+
 # --- KAMERA KALİBRASYON VE HIZLANDIRILMIŞ FİLTRE AYARLARI ---
 BASE_HORIZONTAL_FOV = 65.0
 BASE_VERTICAL_FOV = 40.0
@@ -29,8 +51,7 @@ with open(log_filename, mode="w", newline="") as f:
         "Kontrast_SNR",
     ])
 
-# Windows'ta yüksek FPS için DirectShow (CAP_DSHOW) ve MJPG kodeği
-cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
@@ -38,7 +59,7 @@ cap.set(cv2.CAP_PROP_FPS, 30)
 
 ret, first_frame = cap.read()
 if not ret:
-    print("HATA: Kamera açılamadı!")
+    print("HATA: Seçilen kamera açılamadı!")
     exit()
 
 h, w = first_frame.shape[:2]
@@ -53,9 +74,7 @@ bg_subtractor = cv2.createBackgroundSubtractorMOG2(
     history=400, varThreshold=90, detectShadows=False
 )
 
-# Donanım hızlandırmalı akıcı kare birleştirme tamponu
 acc_frame = first_frame.copy()
-
 prev_time = time.perf_counter()
 prev_az, prev_el = 0.0, 0.0
 mode = "WHOT"
@@ -63,21 +82,18 @@ track_streak = 0
 last_pos = None
 pan_x, pan_y = center_x, center_y
 
-# Hızlı CLAHE nesnesi (her karede yeniden oluşturulmaz)
 clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
 
-print(f"YÜKSEK FPS UAP RADARI AKTİF ({w}x{h}):")
-print(" Kapat | Termal | Hassas+ | Hassas- | Net Zoom+ (20x) | Zoom-")
+print(f"YÜKSEK FPS UAP RADARI AKTİF (Kamera {cam_id} - {w}x{h}):")
+print(" [1] Kapat | [2] Termal | [3] Hassas+ | [4] Hassas- | [5] Net Zoom+ (20x) | [6] Zoom-")
 
 while True:
     ret, raw_frame = cap.read()
     if not ret:
         break
 
-    # 1. Hızlı Kare Harmanlama (CPU yormadan kumlanmayı azaltır)
     cv2.addWeighted(raw_frame, 0.65, acc_frame, 0.35, 0, acc_frame)
 
-    # 2. Hızlı Radar Taraması (Yarı boyutta işleyerek 4x FPS kazancı sağlar)
     small_gray = cv2.cvtColor(
         cv2.resize(acc_frame, (w // 2, h // 2)), cv2.COLOR_BGR2GRAY
     )
@@ -94,14 +110,13 @@ while True:
 
     valid_targets = []
     for c in contours:
-        area = cv2.contourArea(c) * 4  # Tam ekran alanına oranla
+        area = cv2.contourArea(c) * 4
         if MIN_TARGET_AREA < area < MAX_TARGET_AREA:
             sx, sy, sbw, sbh = cv2.boundingRect(c)
             roi = small_gray[sy : sy + sbh, sx : sx + sbw]
             if roi.size > 0:
                 snr = abs(float(np.mean(roi)) - bg_mean)
                 if snr >= CONTRAST_THRESHOLD:
-                    # Koordinatları tam ekrana (2x) geri ölçekle
                     valid_targets.append(((sx * 2, sy * 2, sbw * 2, sbh * 2), snr))
 
     target_locked = False
@@ -109,12 +124,12 @@ while True:
     snr_diff = 0.0
 
     if valid_targets:
-        (x, y, bw, bh), snr_diff = max(valid_targets, key=lambda item: item)
+        (x, y, bw, bh), snr_diff = max(valid_targets, key=lambda item: item[1])
         obj_x = x + bw // 2
         obj_y = y + bh // 2
 
         if last_pos is not None:
-            dist = math.hypot(obj_x - last_pos, obj_y - last_pos)
+            dist = math.hypot(obj_x - last_pos[0], obj_y - last_pos[1])
             track_streak = track_streak + 1 if dist < 160 else 1
         else:
             track_streak = 1
@@ -134,7 +149,6 @@ while True:
         last_pos = None
         pan_x = int(0.9 * pan_x + 0.1 * center_x)
         pan_y = int(0.9 * pan_y + 0.1 * center_y)
-    # 3. SADECE ZOOM AÇIKKEN NETLEŞTİRME VE BÜYÜTME UYGULA
     if zoom_level > 1.0:
         zw = max(32, int(w / zoom_level))
         zh = max(32, int(h / zoom_level))
@@ -147,7 +161,6 @@ while True:
             cropped, (w, h), interpolation=cv2.INTER_LANCZOS4
         )
 
-        # Hızlı Keskinleştirme Çekirdeği (GaussianBlur yerine çok daha hızlıdır)
         kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
         zoomed_frame = cv2.filter2D(zoomed_frame, -1, kernel)
     else:
@@ -165,7 +178,6 @@ while True:
     hud = cv2.cvtColor(display_img, cv2.COLOR_GRAY2BGR)
     hud_color = (220, 255, 220)
 
-    # Merkez Nişangah
     cv2.line(hud, (center_x - 35, center_y), (center_x - 10, center_y), hud_color, 1)
     cv2.line(hud, (center_x + 10, center_y), (center_x + 35, center_y), hud_color, 1)
     cv2.line(hud, (center_x, center_y - 35), (center_x, center_y - 10), hud_color, 1)
@@ -176,7 +188,6 @@ while True:
     curr_hfov = BASE_HORIZONTAL_FOV / zoom_level
     curr_vfov = BASE_VERTICAL_FOV / zoom_level
 
-    # 4. Kilitlenme Kutusu ve Telemetri Çizimi
     if target_locked and target_box is not None:
         x, y, bw, bh, obj_x, obj_y = target_box
 
@@ -289,10 +300,9 @@ while True:
             1,
         )
 
-    # Alt Tuş Rehberi
     cv2.putText(
         hud,
-        "KapatTermalHassas+Hassas-Net Zoom+ (20x)Zoom-",
+        "[1]Kapat [2]Termal [3]Hassas+ [4]Hassas- [5]Net Zoom+ (20x) [6]Zoom-",
         (20, h - 12),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.45,
@@ -300,7 +310,6 @@ while True:
         1,
     )
 
-    # Üst Bilgi Paneli
     fps = 1.0 / dt
     prev_time = curr_time
     utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -335,7 +344,6 @@ while True:
 
     cv2.imshow("OTONOM UAP GOZLEM SISTEMI", hud)
 
-    # --- 1-2-3-4-5-6 TUŞ KONTROLLERİ ---
     key = cv2.waitKey(1) & 0xFF
     if key == ord("1"):
         break
